@@ -1,0 +1,12 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[codz]
+*$py.class
+
+*.i
+*.ii
+*.gpu
+*.ptx
+*.cubin
+*.sass
+*.fatbin

@@ -1,0 +1,36 @@
+[project]
+name = "depthwise-conv2d-cute"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    # The DSL only imports this for --enable-tvm-ffi, which ops.py compiles with.
+    "apache-tvm-ffi>=0.1.16",
+    "nvidia-cutlass-dsl[cu13]>=4.9.0,<5",
+    "torch>=2.14.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.14,<0.15"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "PT", "NPY"]
+ignore = ["RUF002", "RUF003"]
+
+[tool.ty.environment]
+extra-paths = [".venv/lib/python3.14/site-packages/nvidia_cutlass_dsl/dsl_packages"]
+
+[tool.pytest]
+testpaths = ["tests"]
+addopts = ["-q"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
