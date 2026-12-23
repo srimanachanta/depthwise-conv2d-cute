@@ -1,6 +1,10 @@
 [project]
 name = "depthwise-conv2d-cute"
 version = "0.1.0"
+description = "Depthwise conv2d forward and backward kernels for PyTorch, written in CuTe DSL"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     # The DSL only imports this for --enable-tvm-ffi, which ops.py compiles with.
