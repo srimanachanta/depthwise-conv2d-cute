@@ -1,10 +1,9 @@
 """PyTorch integration: compile cache, custom ops and autograd.
 
 Compile-time parameters (each distinct value compiles a new kernel): dtype,
-filter size, stride, bias presence, tile configuration, index width and,
-for the input gradient, the padding modulo the stride. Batch, channels,
-spatial size and padding are runtime values, so a new image size reuses the
-compiled kernel.
+filter size, stride, bias presence, tile, index width and, for the input
+gradient, the padding modulo the stride. Batch, channels, spatial size and
+padding are runtime values, so a new image size reuses the compiled kernel.
 """
 
 import functools
@@ -18,8 +17,8 @@ import torch
 from cutlass import Int32
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-from .configs import select_plan
-from .kernels import MAX_FILTER, DepthwiseConvMma, DepthwiseWgradMma, MmaTile, WgradTile
+from .configs import select_kernel
+from .kernels import ELT, MAX_FILTER, ConvMma, WgradMma
 
 _DTYPES = {torch.bfloat16: cutlass.BFloat16, torch.float16: cutlass.Float16}
 _NCHW_CHANNELS_LAST = (3, 0, 2, 1)
@@ -28,58 +27,34 @@ _TMA_ALIGN = 16
 _OPTIONS = "--enable-tvm-ffi --divmod-semantics=python"
 
 
-def _fake_activation(dtype, n, c, h, w, idx32):
-    return make_fake_compact_tensor(
-        dtype,
-        (n, c, h, w),
-        stride_order=_NCHW_CHANNELS_LAST,
-        assumed_align=_TMA_ALIGN,
-        use_32bit_stride=idx32,
-    )
-
-
 # Returns the positional-only tvm-ffi function, which skips the DSL's per-call
 # keyword-argument wrapper.
 @functools.cache
-def _compile(
-    kind: str,
-    dtype: torch.dtype,
-    kh,
-    kw,
-    sh,
-    sw,
-    has_bias,
-    tile: MmaTile | WgradTile,
-    idx32,
-    pad_phase,
-):
-    cdt = _DTYPES[dtype]
+def _compile(op: ConvMma | WgradMma, dtype: torch.dtype, idx32: bool):
     sym = cute.sym_int32 if idx32 else cute.sym_int64
+    fake = functools.partial(make_fake_compact_tensor, _DTYPES[dtype], use_32bit_stride=idx32)
     n, h, w, ho, wo = (sym() for _ in range(5))
-    c = sym(divisibility=_TMA_ALIGN * 8 // cdt.width)
-    x = _fake_activation(cdt, n, c, h, w, idx32)
-    y = _fake_activation(cdt, n, c, ho, wo, idx32)
-    stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-    pad = (Int32(0), Int32(0))
-    # The weight gradient is written unpadded, so its channels are their own size.
-    wc = sym() if kind == "wgrad" else c
-    wt = make_fake_compact_tensor(
-        cdt, (wc, 1, kh, kw), stride_order=(3, 2, 1, 0), use_32bit_stride=idx32
+    c = sym(divisibility=_TMA_ALIGN // ELT)
+    x, y = (
+        fake((n, c, *hw), stride_order=_NCHW_CHANNELS_LAST, assumed_align=_TMA_ALIGN)
+        for hw in ((h, w), (ho, wo))
     )
-    b = make_fake_compact_tensor(cdt, (wc,), use_32bit_stride=idx32) if has_bias else None
-    if kind == "wgrad":
+    is_wgrad = isinstance(op, WgradMma)
+    # The weight gradient is written unpadded, so its channels are their own size.
+    wc = sym() if is_wgrad else c
+    wt = fake((wc, 1, op.kh, op.kw), stride_order=(3, 2, 1, 0))
+    b = fake((wc,)) if op.has_bias else None
+    if is_wgrad:
         workspace = make_fake_compact_tensor(
             cutlass.Float32, (sym(),), use_32bit_stride=idx32, assumed_align=16
         )
-        op = DepthwiseWgradMma(kh, kw, sh, sw, tile, has_bias)
-        return cute.compile(
-            op, x, y, wt, b, workspace, *pad, Int32(1), stream, options=_OPTIONS
-        ).__tvm_ffi_object__()
-    src, dst = (x, y) if kind == "fwd" else (y, x)
-    op = DepthwiseConvMma(kh, kw, sh, sw, tile, kind == "dgrad", pad_phase)
-    return cute.compile(
-        op, src, wt, b, dst, *pad, Int32(1), stream, options=_OPTIONS
-    ).__tvm_ffi_object__()
+        tensors = x, y, wt, b, workspace
+    else:
+        tensors = (y, wt, b, x) if op.transposed else (x, wt, b, y)
+    pad_h, pad_w, slots, launches = Int32(0), Int32(0), Int32(1), Int32(1)
+    stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    fn = cute.compile(op, *tensors, pad_h, pad_w, slots, launches, stream, options=_OPTIONS)
+    return fn.__tvm_ffi_object__()
 
 
 def _tma_ready(t: torch.Tensor, channels: int) -> torch.Tensor:
@@ -96,9 +71,11 @@ def _tma_ready(t: torch.Tensor, channels: int) -> torch.Tensor:
 
 def _padded(v: torch.Tensor | None, channels: int) -> torch.Tensor | None:
     """A per-channel tensor (bias or weight) padded with zeros up to ``channels`` along dim 0."""
-    if v is None or v.shape[0] == channels:
-        return None if v is None else v.contiguous()
-    return torch.cat([v, v.new_zeros((channels - v.shape[0], *v.shape[1:]))]).contiguous()
+    if v is None:
+        return None
+    if v.shape[0] != channels:
+        v = torch.cat([v, v.new_zeros((channels - v.shape[0], *v.shape[1:]))])
+    return v.contiguous()
 
 
 def _empty_like_nchw(ref: torch.Tensor, shape) -> torch.Tensor:
@@ -119,12 +96,13 @@ def _out_shape(x, weight, stride, padding):
 class _Layer(NamedTuple):
     """Compiled kernel of one pass and what its launch needs.
 
-    ``fn`` is None when the pass has nothing to compute. ``workspace`` is the
-    size of the weight gradient's partial sums.
+    ``fn`` is None when the pass has nothing to compute. ``split`` is
+    ``(slots, launches)`` of ``select_kernel``, and ``workspace`` the size of
+    the weight gradient's partial sums.
     """
 
     fn: Callable | None
-    ctas: int
+    split: tuple[int, int]
     x_shape: tuple
     y_shape: tuple
     workspace: int = 0
@@ -141,15 +119,12 @@ def _layer(kind, x_shape, kernel, stride, padding, has_bias, dtype, device) -> _
     x_shape = (n, cp, h, w)
     y_shape = (n, cp, _out_size(h, kh, stride[0], pt, pb), _out_size(w, kw, stride[1], pl, pr))
     if math.prod(x_shape) == 0 or math.prod(y_shape) == 0:
-        return _Layer(None, 0, x_shape, y_shape)
-    plan = select_plan(kind, x_shape, y_shape, kernel, stride, (pt, pl), device)
-    workspace = 0
-    if kind == "wgrad":
-        geo = DepthwiseWgradMma(kh, kw, *stride, plan.tile, has_bias)
-        workspace = geo.workspace_size(cp, plan.ctas)
+        return _Layer(None, (0, 0), x_shape, y_shape)
+    gpu = torch.cuda.get_device_properties(device)
+    op, *split = select_kernel(kind, x_shape, y_shape, kernel, stride, (pt, pl), has_bias, gpu)
+    workspace = op.workspace_size(cp, *split) if kind == "wgrad" else 0
     idx32 = max(math.prod(x_shape), math.prod(y_shape), workspace) < 2**31
-    fn = _compile(kind, dtype, kh, kw, *stride, has_bias, plan.tile, idx32, plan.pad_phase)
-    return _Layer(fn, plan.ctas, x_shape, y_shape, workspace)
+    return _Layer(_compile(op, dtype, idx32), tuple(split), x_shape, y_shape, workspace)
 
 
 def _unpadded(t: torch.Tensor, c: int) -> torch.Tensor:
@@ -178,7 +153,8 @@ def _forward(x, weight, bias, stride, padding):
         return _empty_like_nchw(x, (y_shape[0], c, *y_shape[2:]))
     cp = y_shape[1]
     y = _empty_like_nchw(x, y_shape)
-    layer.fn(_tma_ready(x, cp), _padded(weight, cp), _padded(bias, cp), y, *padding[:2], layer.ctas)
+    weight, bias = _padded(weight, cp), _padded(bias, cp)
+    layer.fn(_tma_ready(x, cp), weight, bias, y, *padding[:2], *layer.split)
     return _unpadded(y, c)
 
 
@@ -193,7 +169,8 @@ def input_grad(grad_out, x, weight, stride, padding) -> torch.Tensor:
         return _empty_like_nchw(x, x.shape).zero_()
     cp = layer.x_shape[1]
     grad_x = _empty_like_nchw(x, layer.x_shape)
-    layer.fn(_tma_ready(grad_out, cp), _padded(weight, cp), None, grad_x, *padding[:2], layer.ctas)
+    dy, weight = _tma_ready(grad_out, cp), _padded(weight, cp)
+    layer.fn(dy, weight, None, grad_x, *padding[:2], *layer.split)
     return _unpadded(grad_x, x.shape[1])
 
 
@@ -214,7 +191,7 @@ def weight_grad(grad_out, x, weight_shape, has_bias, stride, padding) -> list[to
         db,
         torch.empty(layer.workspace, dtype=torch.float32, device=x.device),
         *padding[:2],
-        layer.ctas,
+        *layer.split,
     )
     return grads
 

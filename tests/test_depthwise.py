@@ -1,10 +1,12 @@
 import itertools
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from depthwise_conv2d_cute import depthwise_conv2d
+from depthwise_conv2d_cute.configs import select_kernel
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
@@ -253,6 +255,59 @@ def test_invalid_launch():
         depthwise_conv2d(x, w, groups=8)
 
 
-@pytest.mark.parametrize(("k", "kw", "stride"), [(9, 9, 2), (15, 15, 1), (1, 13, 1), (13, 1, 1)])
+@pytest.mark.parametrize(
+    ("k", "kw", "stride"),
+    [(9, 9, 2), (11, 11, 1), (13, 13, 2), (15, 15, 1), (1, 13, 1), (13, 1, 1)],
+)
 def test_large_filters(k, kw, stride):
     _compare(*_inputs(2, 64, 23, 23, k, torch.bfloat16, True, kw=kw), stride, (k // 2, kw // 2))
+
+
+@pytest.mark.parametrize("stride", [(3, 3), (1, 4), (5, 2), (7, 7), (8, 8), (12, 1)])
+def test_strides(stride):
+    _compare(*_inputs(2, 40, 37, 29, 5, torch.bfloat16, True), stride, 2)
+
+
+def test_input_grad_stride_limit():
+    x, w, _ = _inputs(1, 32, 20, 20, 3, torch.bfloat16, False)
+    y = depthwise_conv2d(x.requires_grad_(), w, stride=(1, 9), groups=32)
+    with pytest.raises(NotImplementedError, match="stride above 8"):
+        y.sum().backward()
+
+
+@pytest.mark.parametrize(
+    ("n", "c", "h", "w", "k"),
+    [(1, 1, 1, 1, 1), (1, 4304, 3, 3, 3), (300, 8, 4, 4, 3), (1, 8, 3, 700, 3)],
+)
+def test_extreme_shapes(n, c, h, w, k):
+    # One pixel, more channel tiles than SMs, and launches with many tiny or partial tiles.
+    _compare(*_inputs(n, c, h, w, k, torch.bfloat16, True), 1, k // 2)
+
+
+@pytest.mark.parametrize("stride", [1, 2])
+def test_split_passes(stride, monkeypatch):
+    # A long pass takes several launches. This DRAM is slow enough for a small pass to
+    # need them, and no other test plans these shapes, as plans are cached.
+    real = torch.cuda.get_device_properties(0)
+    gpu = SimpleNamespace(
+        shared_memory_per_block_optin=real.shared_memory_per_block_optin,
+        multi_processor_count=real.multi_processor_count,
+        memory_clock_rate=1 << 16,
+        memory_bus_width=256,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: gpu)
+    _compare(*_inputs(5, 72, 40, 33, 3, torch.bfloat16, True), stride, 1)
+
+
+@pytest.mark.parametrize("smem", [101376, 232448])
+def test_every_filter_has_a_kernel(smem):
+    # The shared memory of a consumer GPU's SM and of an H100's.
+    gpu = SimpleNamespace(
+        shared_memory_per_block_optin=smem,
+        multi_processor_count=70,
+        memory_clock_rate=14001000,
+        memory_bus_width=256,
+    )
+    for kind, k, s in itertools.product(("fwd", "dgrad", "wgrad"), range(1, 16), range(1, 5)):
+        x, y = (16, 64, 56, 56), (16, 64, *((56 + k // 2 * 2 - k) // s + 1,) * 2)
+        select_kernel(kind, x, y, (k, k), (s, s), (k // 2, k // 2), kind != "dgrad", gpu)

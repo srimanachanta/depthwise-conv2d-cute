@@ -14,6 +14,7 @@ Depthwise conv2d kernels for PyTorch, written in [CuTe DSL](https://github.com/N
 - Tensors must be `bfloat16` or `float16`. Accumulation is in fp32.
 - Filters can be up to 15x15.
 - Dilation is not supported.
+- The input gradient supports horizontal strides up to 8.
 - The output is channels_last. Inputs in other memory formats are converted first.
 
 ## Benchmark
